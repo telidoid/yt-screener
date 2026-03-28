@@ -24,84 +24,99 @@ class Commands
     [Command("screenshot", Description = "Capture a frame from a YouTube video")]
     public async Task Screenshot(
         [Argument(Description = "YouTube video URL")] string url,
-        [Argument(Description = "Timestamp (e.g. 1:23:45, 5:30, or 90)")] string timestamp,
+        [Argument(Description = "Timestamp (e.g. 1:23:45.500, 5:30, or 90)")] string timestamp,
         [Option('o', Description = "Output file path")] string? output)
     {
-        var framePath = await ExtractFrameAsync(url, timestamp, output);
+        var (videoId, streamInfo) = await ResolveStreamAsync(url);
+        var framePath = await ExtractFrameFromStreamAsync(videoId, streamInfo, timestamp, output);
         Console.WriteLine($"Saved frame to {framePath}");
     }
 
     [Command("transcribe", Description = "Capture a frame from a YouTube video and transcribe code using Ollama")]
     public async Task Transcribe(
         [Argument(Description = "YouTube video URL")] string url,
-        [Argument(Description = "Timestamp (e.g. 1:23:45, 5:30, or 90)")] string timestamp,
+        [Argument(Description = "Timestamps (e.g. 1:23:45.500, 5:30, or 90)")] string[] timestamps,
         [Option('m', Description = "Ollama vision model name")] string model = "qwen2.5vl",
         [Option('o', Description = "Output file for transcribed text (defaults to stdout)")] string? output = null,
         [Option('t', Description = "Show elapsed time")] bool time = false)
     {
-        var framePath = await ExtractFrameAsync(url, timestamp);
+        var (videoId, streamInfo) = await ResolveStreamAsync(url);
+
+        var framePaths = new List<string>();
+        for (var i = 0; i < timestamps.Length; i++)
+            framePaths.Add(await ExtractFrameFromStreamAsync(videoId, streamInfo, timestamps[i]));
+
         try
         {
-            Console.WriteLine($"Sending frame to Ollama ({model})...");
-            var sw = Stopwatch.StartNew();
-
-            var imageBytes = await File.ReadAllBytesAsync(framePath);
-            var base64Image = Convert.ToBase64String(imageBytes);
-
-            var request = new
+            for (var i = 0; i < timestamps.Length; i++)
             {
-                model,
-                messages = new[]
+                var ts = timestamps[i];
+                if (timestamps.Length > 1)
+                    Console.WriteLine($"\n--- [{i + 1}/{timestamps.Length}] {ts} ---");
+
+                Console.WriteLine($"Sending frame to Ollama ({model})...");
+                var sw = Stopwatch.StartNew();
+
+                var imageBytes = await File.ReadAllBytesAsync(framePaths[i]);
+                var base64Image = Convert.ToBase64String(imageBytes);
+
+                var request = new
                 {
-                    new
+                    model,
+                    messages = new[]
                     {
-                        role = "user",
-                        content = "Respond in this exact format:\n" +
-                            "SCREEN: <what is shown on screen — max 20 words>\n" +
-                            "CODE:\n<transcribe code exactly, or NONE if no code is visible>\n\n" +
-                            "Rules:\n" +
-                            "- Only transcribe code you can literally read character by character in the image\n" +
-                            "- If the main content area shows a UI, dashboard, app, or webpage instead of code, write NONE\n" +
-                            "- File names in tabs or sidebars are NOT code\n" +
-                            "- NEVER generate or guess code that you cannot see written out in the editor area",
-                        images = new[] { base64Image }
-                    }
-                },
-                stream = false
-            };
+                        new
+                        {
+                            role = "user",
+                            content = "Respond in this exact format:\n" +
+                                "SCREEN: <what is shown on screen — max 20 words>\n" +
+                                "CODE:\n<transcribe code exactly, or NONE if no code is visible>\n\n" +
+                                "Rules:\n" +
+                                "- Only transcribe code you can literally read character by character in the image\n" +
+                                "- If the main content area shows a UI, dashboard, app, or webpage instead of code, write NONE\n" +
+                                "- File names in tabs or sidebars are NOT code\n" +
+                                "- NEVER generate or guess code that you cannot see written out in the editor area",
+                            images = new[] { base64Image }
+                        }
+                    },
+                    stream = false
+                };
 
-            var response = await Http.PostAsJsonAsync("http://localhost:11434/api/chat", request);
-            if (!response.IsSuccessStatusCode)
-            {
-                var errorBody = await response.Content.ReadAsStringAsync();
-                throw new InvalidOperationException($"Ollama error ({response.StatusCode}): {errorBody}");
-            }
-            var result = await response.Content.ReadFromJsonAsync<OllamaChatResponse>();
-            var transcription = result?.Message?.Content ?? "";
+                var response = await Http.PostAsJsonAsync("http://localhost:11434/api/chat", request);
+                if (!response.IsSuccessStatusCode)
+                {
+                    var errorBody = await response.Content.ReadAsStringAsync();
+                    throw new InvalidOperationException($"Ollama error ({response.StatusCode}): {errorBody}");
+                }
+                var result = await response.Content.ReadFromJsonAsync<OllamaChatResponse>();
+                var transcription = result?.Message?.Content ?? "";
 
-            sw.Stop();
-            if (time)
-                await Console.Error.WriteLineAsync($"Transcription took {sw.Elapsed.TotalSeconds:F1}s");
+                sw.Stop();
+                if (time)
+                    await Console.Error.WriteLineAsync($"Transcription took {sw.Elapsed.TotalSeconds:F1}s");
 
-            if (output is not null)
-            {
-                await File.WriteAllTextAsync(output, transcription);
-                Console.WriteLine($"Saved transcription to {output}");
-            }
-            else
-            {
-                Console.WriteLine(transcription);
+                if (output is not null)
+                {
+                    var prefix = timestamps.Length > 1 && i > 0 ? $"\n--- {ts} ---\n" : "";
+                    await File.AppendAllTextAsync(output, prefix + transcription + "\n");
+                    if (i == timestamps.Length - 1)
+                        Console.WriteLine($"Saved transcriptions to {output}");
+                }
+                else
+                {
+                    Console.WriteLine(transcription);
+                }
             }
         }
         finally
         {
-            File.Delete(framePath);
+            foreach (var framePath in framePaths)
+                File.Delete(framePath);
         }
     }
 
-    private static async Task<string> ExtractFrameAsync(string url, string timestamp, string? outputPath = null)
+    private static async Task<(VideoId VideoId, IVideoStreamInfo StreamInfo)> ResolveStreamAsync(string url)
     {
-        var time = ParseTimestamp(timestamp);
         var youtube = new YoutubeClient();
         var videoId = VideoId.Parse(url);
 
@@ -112,6 +127,12 @@ class Commands
             .Where(s => s.Container == Container.Mp4)
             .GetWithHighestVideoQuality();
 
+        return (videoId, streamInfo);
+    }
+
+    private static async Task<string> ExtractFrameFromStreamAsync(VideoId videoId, IVideoStreamInfo streamInfo, string timestamp, string? outputPath = null)
+    {
+        var time = ParseTimestamp(timestamp);
         var framePath = outputPath ?? Path.Combine(Path.GetTempPath(), $"frame_{videoId}_{time.TotalSeconds:F0}s.png");
 
         var timeStr = time.TotalHours >= 1 ? time.ToString(@"h\:mm\:ss\.fff") : time.ToString(@"m\:ss\.fff");
