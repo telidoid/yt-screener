@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Net.Http.Json;
-using System.Text.Json;
 using System.Text.Json.Serialization;
 using Cocona;
 using YoutubeExplode;
@@ -13,6 +12,15 @@ app.Run();
 
 class Commands
 {
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(5) };
+
+    private static readonly string[] TimestampFormats =
+    [
+        @"h\:mm\:ss\.FFF", @"h\:mm\:ss\,FFF", @"h\:mm\:ss",
+        @"m\:ss\.FFF", @"m\:ss\,FFF", @"m\:ss",
+        @"mm\:ss\.FFF", @"mm\:ss\,FFF", @"mm\:ss"
+    ];
+
     [Command("screenshot", Description = "Capture a frame from a YouTube video")]
     public async Task Screenshot(
         [Argument(Description = "YouTube video URL")] string url,
@@ -27,7 +35,7 @@ class Commands
     public async Task Transcribe(
         [Argument(Description = "YouTube video URL")] string url,
         [Argument(Description = "Timestamp (e.g. 1:23:45, 5:30, or 90)")] string timestamp,
-        [Option('m', Description = "Ollama vision model name")] string model,
+        [Option('m', Description = "Ollama vision model name")] string model = "qwen2.5vl",
         [Option('o', Description = "Output file for transcribed text (defaults to stdout)")] string? output = null,
         [Option('t', Description = "Show elapsed time")] bool time = false)
     {
@@ -40,7 +48,6 @@ class Commands
             var imageBytes = await File.ReadAllBytesAsync(framePath);
             var base64Image = Convert.ToBase64String(imageBytes);
 
-            using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
             var request = new
             {
                 model,
@@ -63,7 +70,7 @@ class Commands
                 stream = false
             };
 
-            var response = await http.PostAsJsonAsync("http://localhost:11434/api/chat", request);
+            var response = await Http.PostAsJsonAsync("http://localhost:11434/api/chat", request);
             if (!response.IsSuccessStatusCode)
             {
                 var errorBody = await response.Content.ReadAsStringAsync();
@@ -74,7 +81,7 @@ class Commands
 
             sw.Stop();
             if (time)
-                Console.Error.WriteLine($"Transcription took {sw.Elapsed.TotalSeconds:F1}s");
+                await Console.Error.WriteLineAsync($"Transcription took {sw.Elapsed.TotalSeconds:F1}s");
 
             if (output is not null)
             {
@@ -117,39 +124,23 @@ class Commands
             UseShellExecute = false
         })!;
 
+        var stderrTask = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync();
+        var stderr = await stderrTask;
 
         if (process.ExitCode != 0)
-        {
-            var error = await process.StandardError.ReadToEndAsync();
-            throw new InvalidOperationException($"ffmpeg failed (exit {process.ExitCode}): {error}");
-        }
+            throw new InvalidOperationException($"ffmpeg failed (exit {process.ExitCode}): {stderr}");
 
         return framePath;
     }
 
     private static TimeSpan ParseTimestamp(string input)
     {
-        string[] formats =
-        [
-            @"h\:mm\:ss\.FFF", @"h\:mm\:ss\,FFF", @"h\:mm\:ss",
-            @"m\:ss\.FFF", @"m\:ss\,FFF", @"m\:ss",
-            @"mm\:ss\.FFF", @"mm\:ss\,FFF", @"mm\:ss"
-        ];
-        if (TimeSpan.TryParseExact(input, formats, null, out var ts)) return ts;
+        if (TimeSpan.TryParseExact(input, TimestampFormats, null, out var ts)) return ts;
         if (double.TryParse(input, out var seconds)) return TimeSpan.FromSeconds(seconds);
         throw new ArgumentException($"Invalid timestamp format: '{input}'. Use HH:MM:SS[.ms], MM:SS[.ms], or seconds.");
     }
 }
 
-class OllamaChatResponse
-{
-    [JsonPropertyName("message")]
-    public OllamaChatMessage? Message { get; set; }
-}
-
-class OllamaChatMessage
-{
-    [JsonPropertyName("content")]
-    public string? Content { get; set; }
-}
+record OllamaChatResponse([property: JsonPropertyName("message")] OllamaChatMessage? Message);
+record OllamaChatMessage([property: JsonPropertyName("content")] string? Content);
